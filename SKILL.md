@@ -54,6 +54,10 @@ Useful flags:
   planted rules, global `permissions.deny`, blocking hooks, and auto-memory contamination.
 - `--include-claude-logs` — Also scan recent `~/.claude/projects/*/*.jsonl` transcripts for sub-agent
   policy escalations or unrequested refusals (redacted summaries only).
+- `--include-codex-logs` — Also scan recent `~/.codex/sessions/` (and `archived_sessions/`) rollout
+  transcripts for hook denials, policy holds, and self-imposed caps (redacted summaries only).
+- `--codex-thread <id|uri>` — Filter Codex transcript scanning to a single thread UUID or
+  `codex://threads/<uuid>` URI (implies `--include-codex-logs`).
 - `--format json` — Structured JSON output for programmatic inspection.
 
 Read the scanner report completely before jumping to conclusions. Use it to prioritize which files

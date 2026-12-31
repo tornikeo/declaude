@@ -60,6 +60,10 @@ python3 scripts/scan.py . --weeks 4 --include-home
 # Also scan recent local Claude Code session transcripts (redacted snippets)
 python3 scripts/scan.py . --weeks 4 --include-home --include-claude-logs
 
+# Also scan recent local Codex rollout transcripts (or a single codex://threads/<uuid>)
+python3 scripts/scan.py . --weeks 4 --include-home --include-codex-logs
+python3 scripts/scan.py . --weeks 4 --include-home --codex-thread codex://threads/<uuid>
+
 # JSON output
 python3 scripts/scan.py . --weeks 4 --format json
 ```

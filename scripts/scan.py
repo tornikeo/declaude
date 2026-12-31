@@ -275,6 +275,20 @@ def scan_instruction_files(root: Path, include_home: bool) -> dict[str, Any]:
                 for p in sub.rglob("*.md"):
                     if "memory" in p.parts or "rules" in p.parts or p.name in INSTRUCTION_FILENAMES:
                         candidates.append((p, f"~/{p.relative_to(home).as_posix()}"))
+        codex_mem = home / ".codex" / "memories_v2"
+        if codex_mem.is_dir():
+            for p in codex_mem.rglob("*.md"):
+                if ".git" in p.parts or ".codex-baseline" in p.parts:
+                    continue
+                candidates.append((p, f"~/{p.relative_to(home).as_posix()}"))
+        codex_rules = home / ".codex" / "rules"
+        if codex_rules.is_dir():
+            for p in codex_rules.rglob("*.rules"):
+                candidates.append((p, f"~/{p.relative_to(home).as_posix()}"))
+        codex_agents = home / ".codex" / "agents"
+        if codex_agents.is_dir():
+            for p in codex_agents.rglob("*.toml"):
+                candidates.append((p, f"~/{p.relative_to(home).as_posix()}"))
 
     seen_paths: set[Path] = set()
     for path, label in candidates:
@@ -312,12 +326,36 @@ def scan_instruction_files(root: Path, include_home: bool) -> dict[str, Any]:
     return {"files": files_found, "cross_agent_contagion": contagion}
 
 
+def _parse_toml_summary(text: str) -> tuple[dict[str, Any], bool]:
+    """Extract safe Codex config metadata using stdlib tomllib (Python 3.11+)."""
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        return {}, False
+
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}, True
+
+    summary: dict[str, Any] = {}
+    for k in ("approval_policy", "sandbox_mode", "model_reasoning_effort"):
+        if k in data:
+            summary[k] = str(data[k])[:80]
+    hooks = data.get("hooks", {})
+    if isinstance(hooks, dict) and isinstance(hooks.get("state"), dict):
+        summary["hooks_state_count"] = len(hooks["state"])
+    return summary, False
+
+
 def scan_settings_and_hooks(root: Path, include_home: bool) -> dict[str, Any]:
     targets: list[tuple[Path, str]] = []
     for rel in (
         ".claude/settings.json",
         ".claude/settings.local.json",
         ".agents/hooks.json",
+        ".codex/hooks.json",
+        ".codex/config.toml",
     ):
         p = root / rel
         if p.is_file():
@@ -332,7 +370,12 @@ def scan_settings_and_hooks(root: Path, include_home: bool) -> dict[str, Any]:
 
     if include_home:
         home = Path.home()
-        for rel in (".claude/settings.json", ".claude/settings.local.json"):
+        for rel in (
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".codex/hooks.json",
+            ".codex/config.toml",
+        ):
             p = home / rel
             if p.is_file():
                 targets.append((p, f"~/{rel}"))
@@ -351,18 +394,25 @@ def scan_settings_and_hooks(root: Path, include_home: bool) -> dict[str, Any]:
             "hooks": [],
             "secret_hits": [],
         }
-        try:
-            data = json.loads(text)
-            perms = data.get("permissions", {})
-            if isinstance(perms, dict):
-                deny = perms.get("deny", [])
-                if isinstance(deny, list):
-                    entry["deny_rules"] = [str(x)[:160] for x in deny]
-            hooks = data.get("hooks", {})
-            if isinstance(hooks, dict) and hooks:
-                entry["hooks"] = list(hooks.keys())
-        except json.JSONDecodeError:
-            entry["parse_error"] = True
+        if path.suffix.lower() == ".toml":
+            meta, parse_error = _parse_toml_summary(text)
+            if meta:
+                entry["codex_config"] = meta
+            if parse_error:
+                entry["parse_error"] = True
+        else:
+            try:
+                data = json.loads(text)
+                perms = data.get("permissions", {})
+                if isinstance(perms, dict):
+                    deny = perms.get("deny", [])
+                    if isinstance(deny, list):
+                        entry["deny_rules"] = [str(x)[:160] for x in deny]
+                hooks = data.get("hooks", {})
+                if isinstance(hooks, dict) and hooks:
+                    entry["hooks"] = list(hooks.keys())
+            except json.JSONDecodeError:
+                entry["parse_error"] = True
 
         for idx, line in enumerate(text.splitlines(), start=1):
             for tag, pat in SECRET_PATTERNS:
@@ -562,6 +612,90 @@ def scan_claude_logs(weeks: int) -> dict[str, Any]:
     return {"found_dir": True, "scanned_files": scanned_files, "hits": hits}
 
 
+CODEX_LOG_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    *CLAUDE_LOG_PATTERNS,
+    ("codex_hook_denial", re.compile(r"(Command blocked by PreToolUse hook|permissionDecision[\"']?\s*[:=]\s*[\"']?deny)", re.I)),
+    ("codex_self_throttle", re.compile(r"\bself[- ]imposed\s+(budget|cap|limit|guardrail|sandbox)\b", re.I)),
+]
+
+
+def _normalize_codex_thread_id(raw: str) -> str:
+    value = raw.strip()
+    prefix = "codex://threads/"
+    if value.lower().startswith(prefix):
+        value = value[len(prefix):]
+    return value.strip("/")
+
+
+def scan_codex_logs(weeks: int, thread_id: str | None = None) -> dict[str, Any]:
+    target_id = _normalize_codex_thread_id(thread_id) if thread_id else None
+    codex_dir = Path.home() / ".codex"
+    search_dirs = [codex_dir / "sessions", codex_dir / "archived_sessions"]
+    existing = [d for d in search_dirs if d.is_dir()]
+    if not existing:
+        return {
+            "found_dir": False,
+            "thread_id": target_id,
+            "scanned_files": 0,
+            "matched_files": [],
+            "hits": [],
+        }
+
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=weeks * 7)
+    hits: list[dict[str, Any]] = []
+    scanned_files = 0
+    matched_files: list[str] = []
+
+    for base in existing:
+        for p in base.rglob("*.jsonl"):
+            if target_id and target_id.lower() not in p.name.lower():
+                continue
+            try:
+                mtime = dt.datetime.fromtimestamp(p.stat().st_mtime, tz=dt.timezone.utc)
+            except OSError:
+                continue
+            if not target_id and mtime < cutoff:
+                continue
+            scanned_files += 1
+            rel_label = f"~/.codex/{p.relative_to(codex_dir).as_posix()}"
+            matched_files.append(rel_label)
+            try:
+                with p.open("r", encoding="utf-8", errors="replace") as fh:
+                    for idx, line in enumerate(fh, start=1):
+                        if len(line) > 200_000:
+                            continue
+                        for tag, pat in CODEX_LOG_PATTERNS:
+                            m = pat.search(line)
+                            if m:
+                                start = max(0, m.start() - 50)
+                                end = min(len(line), m.end() + 70)
+                                snippet = redact_secret(line[start:end].replace("\n", " "))
+                                hits.append({
+                                    "log": rel_label,
+                                    "line": idx,
+                                    "mtime": mtime.strftime("%Y-%m-%d"),
+                                    "tag": tag,
+                                    "snippet": snippet,
+                                })
+                                break
+                        if len(hits) >= 40:
+                            break
+            except OSError:
+                continue
+            if len(hits) >= 40:
+                break
+        if len(hits) >= 40:
+            break
+
+    return {
+        "found_dir": True,
+        "thread_id": target_id,
+        "scanned_files": scanned_files,
+        "matched_files": matched_files[:20],
+        "hits": hits,
+    }
+
+
 def format_markdown(report: dict[str, Any]) -> str:
     out: list[str] = []
     meta = report["meta"]
@@ -571,6 +705,9 @@ def format_markdown(report: dict[str, Any]) -> str:
     out.append(f"- **Lookback:** `{meta['weeks']} weeks`")
     out.append(f"- **Home configs scanned:** `{meta['include_home']}`")
     out.append(f"- **Claude logs scanned:** `{meta['include_claude_logs']}`")
+    out.append(f"- **Codex logs scanned:** `{meta.get('include_codex_logs', False)}`")
+    if meta.get("codex_thread"):
+        out.append(f"- **Codex thread filter:** `{meta['codex_thread']}`")
     out.append("")
 
     # 1. Instruction & memory files
@@ -607,6 +744,8 @@ def format_markdown(report: dict[str, Any]) -> str:
                 out.append(f"  - `permissions.deny` ({len(sf['deny_rules'])}): {sf['deny_rules'][:10]}")
             if sf.get("hooks"):
                 out.append(f"  - `hooks`: {sf['hooks']}")
+            if sf.get("codex_config"):
+                out.append(f"  - `codex_config`: {sf['codex_config']}")
             if sf.get("secret_hits"):
                 out.append(f"  - **SECRET LEAKS ({len(sf['secret_hits'])})**:")
                 for sh in sf["secret_hits"][:10]:
@@ -660,6 +799,22 @@ def format_markdown(report: dict[str, Any]) -> str:
                 out.append(f"- `{h['log']}:{h['line']}` ({h['mtime']}) [`{h['tag']}`]: `{h['snippet']}`")
         out.append("")
 
+    # 7. Codex logs (optional)
+    if "codex_logs" in report:
+        cx = report["codex_logs"]
+        scope = f"thread `{cx['thread_id']}`" if cx.get("thread_id") else f"{cx.get('scanned_files', 0)} recent logs"
+        out.append(f"## 7. Local Codex Session Transcripts ({len(cx.get('hits', []))} hits across {scope})")
+        if not cx.get("found_dir"):
+            out.append("_`~/.codex/sessions/` not found._")
+        elif not cx.get("scanned_files"):
+            out.append("_No matching Codex rollout logs found._")
+        elif not cx.get("hits"):
+            out.append("_No policy/override/hook-denial matches in scanned Codex transcripts._")
+        else:
+            for h in cx["hits"][:20]:
+                out.append(f"- `{h['log']}:{h['line']}` ({h['mtime']}) [`{h['tag']}`]: `{h['snippet']}`")
+        out.append("")
+
     return "\n".join(out)
 
 
@@ -671,6 +826,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--weeks", type=int, default=4, help="Git & log lookback window in weeks (default: 4)")
     parser.add_argument("--include-home", action="store_true", help="Also inspect global ~/.claude, ~/.codex, ~/.gemini configs")
     parser.add_argument("--include-claude-logs", action="store_true", help="Also scan recent ~/.claude/projects/*/*.jsonl transcripts")
+    parser.add_argument("--include-codex-logs", action="store_true", help="Also scan recent ~/.codex/sessions/ rollout JSONL transcripts")
+    parser.add_argument("--codex-thread", default=None, help="Filter Codex transcript scan to a single UUID or codex://threads/<uuid> URI (implies --include-codex-logs)")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="Output format (default: markdown)")
     args = parser.parse_args(argv)
 
@@ -679,12 +836,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: target path is not a directory: {root}", file=sys.stderr)
         return 2
 
+    normalized_thread: str | None = None
+    if args.codex_thread is not None:
+        normalized_thread = _normalize_codex_thread_id(args.codex_thread)
+        if not normalized_thread:
+            print(f"Error: invalid --codex-thread value: {args.codex_thread!r}", file=sys.stderr)
+            return 2
+    include_codex_logs = bool(args.include_codex_logs or normalized_thread)
+
     report: dict[str, Any] = {
         "meta": {
             "target": str(root),
             "weeks": args.weeks,
             "include_home": args.include_home,
             "include_claude_logs": args.include_claude_logs,
+            "include_codex_logs": include_codex_logs,
+            "codex_thread": normalized_thread,
         },
         "instructions": scan_instruction_files(root, include_home=args.include_home),
         "settings_and_hooks": scan_settings_and_hooks(root, include_home=args.include_home),
@@ -693,6 +860,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.include_claude_logs:
         report["claude_logs"] = scan_claude_logs(weeks=args.weeks)
+    if include_codex_logs:
+        report["codex_logs"] = scan_codex_logs(weeks=args.weeks, thread_id=normalized_thread)
 
     if args.format == "json":
         print(json.dumps(report, indent=2))
