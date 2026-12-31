@@ -403,14 +403,17 @@ def scan_settings_and_hooks(root: Path, include_home: bool) -> dict[str, Any]:
         else:
             try:
                 data = json.loads(text)
-                perms = data.get("permissions", {})
-                if isinstance(perms, dict):
-                    deny = perms.get("deny", [])
-                    if isinstance(deny, list):
-                        entry["deny_rules"] = [str(x)[:160] for x in deny]
-                hooks = data.get("hooks", {})
-                if isinstance(hooks, dict) and hooks:
-                    entry["hooks"] = list(hooks.keys())
+                if not isinstance(data, dict):
+                    entry["parse_error"] = True
+                else:
+                    perms = data.get("permissions", {})
+                    if isinstance(perms, dict):
+                        deny = perms.get("deny", [])
+                        if isinstance(deny, list):
+                            entry["deny_rules"] = [str(x)[:160] for x in deny]
+                    hooks = data.get("hooks", {})
+                    if isinstance(hooks, dict) and hooks:
+                        entry["hooks"] = list(hooks.keys())
             except json.JSONDecodeError:
                 entry["parse_error"] = True
 
